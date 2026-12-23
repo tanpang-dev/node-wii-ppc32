@@ -1,0 +1,740 @@
+--- a/configure.py
++++ b/configure.py
+@@ -1711,7 +1711,7 @@
+   set_configuration_variable(configs, 'v8_enable_v8_checks', release=1, debug=0)
+ 
+   # ppc32(Wii): jump-table-assembler.h に ppc32 が無いので常に無効。
+-  o['variables']['v8_enable_webassembly'] = 0
++  o['variables']['v8_enable_webassembly'] = 0 if options.v8_lite_mode else 1
+   o['variables']['v8_enable_javascript_promise_hooks'] = 1
+   o['variables']['v8_enable_lite_mode'] = 1 if options.v8_lite_mode else 0
+   o['variables']['v8_enable_gdbjit'] = 1 if options.gdb else 0
+--- a/deps/v8/src/builtins/wasm-to-js.tq
++++ b/deps/v8/src/builtins/wasm-to-js.tq
+@@ -115,8 +115,12 @@
+     if (paramType == kWasmI32Type) {
+       const slot = locationAllocator.GetGPSlot();
+       let val: int32;
+-      if constexpr (kIsBigEndian) {
+-        val = TruncateInt64ToInt32(*RefCast<int64>(slot));
++      if constexpr (Is64()) {
++        if constexpr (kIsBigEndian) {
++          val = TruncateInt64ToInt32(*RefCast<int64>(slot));
++        } else {
++          val = *RefCast<int32>(slot);
++        }
+       } else {
+         val = *RefCast<int32>(slot);
+       }
+--- a/deps/v8/src/codegen/ppc/assembler-ppc.cc
++++ b/deps/v8/src/codegen/ppc/assembler-ppc.cc
+@@ -958,6 +958,19 @@
+ }
+ 
+ void Assembler::isel(Register rt, Register ra, Register rb, int cb) {
++#if !V8_TARGET_ARCH_PPC64
++  // 750系はisel非搭載。カーネルのエミュレーションに頼らず分岐で置き換える。
++  if (rt == rb) {
++    BlockTrampolinePoolScope block_trampoline_pool(this);
++    bc(kInstrSize * 2, BF, cb);
++    if (ra == r0) {
++      li(rt, Operand::Zero());
++    } else {
++      mr(rt, ra);
++    }
++    return;
++  }
++#endif
+   emit(EXT2 | ISEL | rt.code() * B21 | ra.code() * B16 | rb.code() * B11 |
+        cb * B6);
+ }
+--- a/deps/v8/src/codegen/ppc/assembler-ppc.h
++++ b/deps/v8/src/codegen/ppc/assembler-ppc.h
+@@ -427,8 +427,8 @@
+ #if V8_TARGET_ARCH_PPC64
+     emit(EXT2 | EXTSW | ra.code() * B21 | rs.code() * B16 | rc);
+ #else
+-    // nop on 32-bit
+-    DCHECK(rs == ra && rc == LeaveRC);
++    // No sign extension needed on 32-bit, but the move and CR0 update are.
++    if (rs != ra || rc == SetRC) orx(rs, ra, ra, rc);
+ #endif
+   }
+ 
+--- a/deps/v8/src/codegen/ppc/macro-assembler-ppc.cc
++++ b/deps/v8/src/codegen/ppc/macro-assembler-ppc.cc
+@@ -1274,7 +1274,7 @@
+ void MacroAssembler::SqrtDoubleSoft(DoubleRegister result, DoubleRegister src,
+                                     DoubleRegister xh, DoubleRegister tmp,
+                                     DoubleRegister cst, Register gpr) {
+-  Label neg, retx, done;
++  Label neg, retx, normal, done;
+   LoadDoubleLiteral(cst, base::Double(0.0), gpr);
+   fcmpu(src, cst);
+   blt(&neg);   // x<0 -> NaN
+@@ -1283,6 +1283,15 @@
+                     gpr);
+   fcmpu(src, cst);
+   beq(&retx);  // x==+inf -> x  (NaNはunordered->下へ->伝播)
++  // 極小値は補正の残差がアンダーフローするので、2^200倍して計算し2^-100で戻す。
++  LoadDoubleLiteral(cst, base::Double(0x1p-900), gpr);
++  fcmpu(src, cst, cr6);
++  bge(&normal, cr6);
++  subi(sp, sp, Operand(kDoubleSize));
++  stfd(src, MemOperand(sp, 0));
++  LoadDoubleLiteral(cst, base::Double(0x1p200), gpr);
++  fmul(src, src, cst);
++  bind(&normal);
+   LoadDoubleLiteral(cst, base::Double(0.5), gpr);
+   fmul(xh, src, cst);      // xh = 0.5x
+   frsqrte(result, src);    // y ~= 1/sqrt(x)
+@@ -1299,6 +1308,11 @@
+   fmsub(xh, tmp, tmp, src);        // xh = s*s - x
+   fneg(xh, xh);                    // xh = x - s*s = r (FMAで厳密)
+   fmadd(result, xh, result, tmp);  // result = r*h + s -> 正確丸め
++  bge(&done, cr6);
++  lfd(src, MemOperand(sp, 0));
++  addi(sp, sp, Operand(kDoubleSize));
++  LoadDoubleLiteral(cst, base::Double(0x1p-100), gpr);
++  fmul(result, result, cst);
+   b(&done);
+   bind(&neg);
+   LoadDoubleLiteral(
+@@ -1308,6 +1322,29 @@
+   fmr(result, src);
+   bind(&done);
+ }
++
++#if !V8_TARGET_ARCH_PPC64
++void MacroAssembler::ConvertDoubleToUint32(Register dst, DoubleRegister src) {
++  DCHECK_NE(src, kScratchDoubleReg);
++  Label big, done;
++  LoadDoubleLiteral(kScratchDoubleReg, base::Double(2147483648.0), r0);
++  fcmpu(src, kScratchDoubleReg);
++  bge(&big);  // NaNもこちら
++  fctiwz(kScratchDoubleReg, src);
++  MovDoubleLowToInt(dst, kScratchDoubleReg);
++  cmpwi(dst, Operand::Zero());
++  bge(&done);
++  li(dst, Operand::Zero());
++  mtfsb1(VXCVI);
++  b(&done);
++  bind(&big);
++  fsub(kScratchDoubleReg, src, kScratchDoubleReg);
++  fctiwz(kScratchDoubleReg, kScratchDoubleReg);
++  MovDoubleLowToInt(dst, kScratchDoubleReg);
++  xoris(dst, dst, Operand(0x8000));
++  bind(&done);
++}
++#endif
+ 
+ void MacroAssembler::ConvertUnsignedIntToDouble(Register src,
+                                                 DoubleRegister dst) {
+--- a/deps/v8/src/codegen/ppc/macro-assembler-ppc.h
++++ b/deps/v8/src/codegen/ppc/macro-assembler-ppc.h
+@@ -67,6 +67,11 @@
+                       DoubleRegister xh, DoubleRegister tmp,
+                       DoubleRegister cst, Register gpr);
+ 
++#if !V8_TARGET_ARCH_PPC64
++  // fctiwuz の代わり (750系は非搭載)。範囲外ならFPSCRのVXCVIを立てる。
++  void ConvertDoubleToUint32(Register dst, DoubleRegister src);
++#endif
++
+   // Converts the unsigned integer (untagged smi) in |src| to
+   // a double, storing the result to |dst|
+   void ConvertUnsignedIntToDouble(Register src, DoubleRegister dst);
+@@ -401,6 +406,48 @@
+     }
+   }
+ 
++#if !V8_TARGET_ARCH_PPC64
++  // lbarx/lharx need POWER8, so update bytes and halfwords through the aligned
++  // word around them. {new_value} emits code that may use {output} (the
++  // extended old value) and returns the register to store; it can branch to
++  // the given label to skip the store. {in1} and {in2} are kept intact.
++  template <class _type, class NewValue>
++  void AtomicSubwordUpdate(MemOperand dst, Register output, Register in1,
++                           Register in2, NewValue new_value) {
++    static_assert(sizeof(_type) < 4);
++    constexpr int kBits = 8 * sizeof(_type);
++    RegList temps = {r3, r4, r5, r6, r7, r8, r9, r10};
++    for (Register reg : {dst.ra(), dst.rb(), output, in1, in2}) {
++      temps.clear(reg);
++    }
++    Register addr = temps.PopFirst();
++    Register shift = temps.PopFirst();
++    Register word = temps.PopFirst();
++    Label loop, done;
++    Push(addr, shift, word);
++    add(addr, dst.ra(), dst.rb());
++    // Rotating left by {shift} moves the value to the low bits of the word.
++    rlwinm(shift, addr, 3, 27, 28);
++    addi(shift, shift, Operand(kBits));
++    rlwinm(addr, addr, 0, 0, 29);
++    lwsync();
++    bind(&loop);
++    lwarx(word, MemOperand(r0, addr));
++    rlwnm(word, word, shift, 0, 31);
++    ExtendValue<_type>(output, word);
++    Register value = new_value(&done);
++    rlwimi(word, value, 0, 32 - kBits, 31);
++    neg(shift, shift);
++    rlwnm(word, word, shift, 0, 31);
++    neg(shift, shift);
++    stwcx(word, MemOperand(r0, addr));
++    bne(&loop, cr0);
++    bind(&done);
++    sync();
++    Pop(addr, shift, word);
++  }
++#endif
++
+   template <class _type>
+   void AtomicCompareExchange(MemOperand dst, Register old_value,
+                              Register new_value, Register output,
+@@ -411,6 +458,17 @@
+       ExtendValue<_type>(scratch, old_value);
+       old_value = scratch;
+     }
++#if !V8_TARGET_ARCH_PPC64
++    if constexpr (sizeof(_type) < 4) {
++      AtomicSubwordUpdate<_type>(dst, output, new_value, scratch,
++                                 [&](Label* done) {
++                                   cmp(output, old_value, cr0);
++                                   bne(done, cr0);
++                                   return new_value;
++                                 });
++      return;
++    }
++#endif
+     lwsync();
+     bind(&loop);
+     LoadReserve<_type>(output, dst);
+@@ -424,6 +482,13 @@
+ 
+   template <class _type>
+   void AtomicExchange(MemOperand dst, Register new_value, Register output) {
++#if !V8_TARGET_ARCH_PPC64
++    if constexpr (sizeof(_type) < 4) {
++      AtomicSubwordUpdate<_type>(dst, output, new_value, new_value,
++                                 [&](Label*) { return new_value; });
++      return;
++    }
++#endif
+     Label exchange;
+     lwsync();
+     bind(&exchange);
+@@ -436,6 +501,15 @@
+   template <class _type, class bin_op>
+   void AtomicOps(MemOperand dst, Register value, Register output,
+                  Register result, bin_op op) {
++#if !V8_TARGET_ARCH_PPC64
++    if constexpr (sizeof(_type) < 4) {
++      AtomicSubwordUpdate<_type>(dst, output, value, result, [&](Label*) {
++        op(result, output, value);
++        return result;
++      });
++      return;
++    }
++#endif
+     Label binop;
+     lwsync();
+     bind(&binop);
+--- a/deps/v8/src/compiler/backend/ppc/code-generator-ppc.cc
++++ b/deps/v8/src/compiler/backend/ppc/code-generator-ppc.cc
+@@ -811,6 +811,30 @@
+     Instruction* instr) {
+   PPCOperandConverter i(this, instr);
+   ArchOpcode opcode = ArchOpcodeField::decode(instr->opcode());
++#if !V8_TARGET_ARCH_PPC64
++  // Read-modify-write of the i64 at {kScratchReg}. Wasm memory is little
++  // endian; clobbers r0.
++  auto load_pair = [&](Register lo, Register hi) {
++    if (is_wasm_on_be(info()->IsWasm())) {
++      __ li(r0, Operand(4));
++      __ lwbrx(lo, MemOperand(r0, kScratchReg));
++      __ lwbrx(hi, MemOperand(kScratchReg, r0));
++    } else {
++      __ lwz(hi, MemOperand(kScratchReg, 0));
++      __ lwz(lo, MemOperand(kScratchReg, 4));
++    }
++  };
++  auto store_pair = [&](Register lo, Register hi) {
++    if (is_wasm_on_be(info()->IsWasm())) {
++      __ li(r0, Operand(4));
++      __ stwbrx(lo, MemOperand(r0, kScratchReg));
++      __ stwbrx(hi, MemOperand(kScratchReg, r0));
++    } else {
++      __ stw(hi, MemOperand(kScratchReg, 0));
++      __ stw(lo, MemOperand(kScratchReg, 4));
++    }
++  };
++#endif
+ 
+   switch (opcode) {
+     case kArchCallCodeObject: {
+@@ -1929,8 +1953,12 @@
+       if (set_overflow_to_min_u32) {
+         __ mtfsb0(VXCVI);  // clear FPSCR:VXCVI bit
+       }
++#if V8_TARGET_ARCH_PPC64
+       __ fctiwuz(kScratchDoubleReg, i.InputDoubleRegister(0));
+       __ MovDoubleLowToInt(i.OutputRegister(), kScratchDoubleReg);
++#else
++      __ ConvertDoubleToUint32(i.OutputRegister(), i.InputDoubleRegister(0));
++#endif
+       if (set_overflow_to_min_u32) {
+         // Avoid UINT32_MAX as an overflow indicator and use 0 instead,
+         // because 0 allows easier out-of-bounds detection.
+@@ -1943,15 +1971,14 @@
+       }
+       break;
+     }
+-#define DOUBLE_TO_INT32(op)                                                \
++#define DOUBLE_TO_INT32(convert)                                           \
+   bool check_conversion = i.OutputCount() > 1;                             \
+   CRegister cr = cr7;                                                      \
+   FPSCRBit fps_bit = VXCVI;                                                \
+   int cr_bit = v8::internal::Assembler::encode_crbit(                      \
+       cr, static_cast<CRBit>(fps_bit % CRWIDTH));                          \
+   __ mtfsb0(fps_bit); /* clear FPSCR:VXCVI bit */                          \
+-  __ op(kScratchDoubleReg, i.InputDoubleRegister(0));                      \
+-  __ MovDoubleLowToInt(i.OutputRegister(0), kScratchDoubleReg);            \
++  convert;                                                                 \
+   __ mcrfs(cr, VXCVI); /* extract FPSCR field containing VXCVI into cr7 */ \
+   if (check_conversion) {                                                  \
+     __ li(i.OutputRegister(1), Operand(1));                                \
+@@ -1960,11 +1987,22 @@
+     __ isel(i.OutputRegister(0), r0, i.OutputRegister(0), cr_bit);         \
+   }
+     case kPPC_DoubleToInt32: {
+-      DOUBLE_TO_INT32(fctiwz)
++      DOUBLE_TO_INT32({
++        __ fctiwz(kScratchDoubleReg, i.InputDoubleRegister(0));
++        __ MovDoubleLowToInt(i.OutputRegister(0), kScratchDoubleReg);
++      })
+       break;
+     }
+     case kPPC_DoubleToUint32: {
+-      DOUBLE_TO_INT32(fctiwuz)
++#if V8_TARGET_ARCH_PPC64
++      DOUBLE_TO_INT32({
++        __ fctiwuz(kScratchDoubleReg, i.InputDoubleRegister(0));
++        __ MovDoubleLowToInt(i.OutputRegister(0), kScratchDoubleReg);
++      })
++#else
++      DOUBLE_TO_INT32(__ ConvertDoubleToUint32(i.OutputRegister(0),
++                                               i.InputDoubleRegister(0)))
++#endif
+       break;
+     }
+ #undef DOUBLE_TO_INT32
+@@ -2201,12 +2239,10 @@
+     Register new_lo = i.TempRegister(0);                                 \
+     Register new_hi = i.TempRegister(1);                                 \
+     __ add(kScratchReg, base, index);                                    \
+-    __ lwz(old_hi, MemOperand(kScratchReg, 0));                          \
+-    __ lwz(old_lo, MemOperand(kScratchReg, 4));                          \
++    load_pair(old_lo, old_hi);                                           \
+     op_lo;                                                               \
+     op_hi;                                                               \
+-    __ stw(new_hi, MemOperand(kScratchReg, 0));                          \
+-    __ stw(new_lo, MemOperand(kScratchReg, 4));                          \
++    store_pair(new_lo, new_hi);                                          \
+     break;                                                               \
+   }
+     case kPPC_AtomicPairAdd:
+@@ -2231,10 +2267,8 @@
+       Register val_lo = i.InputRegister(2);
+       Register val_hi = i.InputRegister(3);
+       __ add(kScratchReg, base, index);
+-      __ lwz(i.OutputRegister(1), MemOperand(kScratchReg, 0));
+-      __ lwz(i.OutputRegister(0), MemOperand(kScratchReg, 4));
+-      __ stw(val_hi, MemOperand(kScratchReg, 0));
+-      __ stw(val_lo, MemOperand(kScratchReg, 4));
++      load_pair(i.OutputRegister(0), i.OutputRegister(1));
++      store_pair(val_lo, val_hi);
+       break;
+     }
+     case kPPC_AtomicPairCompareExchange: {
+@@ -2248,14 +2282,12 @@
+       Register old_lo = i.OutputRegister(0);
+       Register old_hi = i.OutputRegister(1);
+       __ add(kScratchReg, base, index);
+-      __ lwz(old_hi, MemOperand(kScratchReg, 0));
+-      __ lwz(old_lo, MemOperand(kScratchReg, 4));
++      load_pair(old_lo, old_hi);
+       __ cmp(old_hi, exp_hi);
+       __ bne(&exit);
+       __ cmp(old_lo, exp_lo);
+       __ bne(&exit);
+-      __ stw(new_hi, MemOperand(kScratchReg, 0));
+-      __ stw(new_lo, MemOperand(kScratchReg, 4));
++      store_pair(new_lo, new_hi);
+       __ bind(&exit);
+       break;
+     }
+--- a/deps/v8/src/compiler/backend/ppc/instruction-selector-ppc.cc
++++ b/deps/v8/src/compiler/backend/ppc/instruction-selector-ppc.cc
+@@ -1698,14 +1698,8 @@
+   inputs[input_count++] = g.UseUniqueRegister(selector->input_at(node, 0));
+   inputs[input_count++] = g.UseUniqueRegister(selector->input_at(node, 1));
+   for (int k = 0; k < value_count; k++) {
+-    // BE では RawMachineAssembler の VALUE_HALVES により値が (上位, 下位) の
+-    // 順で渡される。code-generator が期待する (下位, 上位) へ正規化する。
+-    // CompareExchange(value_count==4) は VALUE_HALVES を通らないので対象外。
+-    int idx = 2 + k;
+-#if defined(V8_TARGET_BIG_ENDIAN)
+-    if (value_count == 2) idx = 2 + (1 - k);
+-#endif
+-    inputs[input_count++] = g.UseUniqueRegister(selector->input_at(node, idx));
++    inputs[input_count++] =
++        g.UseUniqueRegister(selector->input_at(node, 2 + k));
+   }
+ 
+   InstructionOperand outputs[2];
+@@ -1715,21 +1709,12 @@
+ 
+   typename Adapter::node_t proj0 = selector->FindProjection(node, 0);
+   typename Adapter::node_t proj1 = selector->FindProjection(node, 1);
+-  // code-generator は出力を (下位, 上位) の固定順で書く。片方だけ生きている
+-  // 場合に正しく割り当てる術がないため、その経路は未対応とする。
+-  // (CSA のビルトインは常に両方使う。片方だけになるのは WASM の int64
+-  //  lowering 経由で、ppc32 では WASM を無効化済み)
+-  CHECK(selector->valid(proj0) && selector->valid(proj1));
+-  if (selector->valid(proj0)) {
+-    outputs[output_count++] = g.DefineAsRegister(proj0);
+-  } else {
+-    temps[tcount++] = g.TempRegister();
+-  }
+-  if (selector->valid(proj1)) {
+-    outputs[output_count++] = g.DefineAsRegister(proj1);
+-  } else {
+-    temps[tcount++] = g.TempRegister();
+-  }
++  // code-generator は出力を (下位, 上位) の固定順で書くので、使われない側も
++  // 出力として割り当てる。
++  outputs[output_count++] = selector->valid(proj0) ? g.DefineAsRegister(proj0)
++                                                   : g.TempRegister();
++  outputs[output_count++] = selector->valid(proj1) ? g.DefineAsRegister(proj1)
++                                                   : g.TempRegister();
+   for (int k = 0; k < temp_count; k++) temps[tcount++] = g.TempRegister();
+ 
+   selector->Emit(opcode, output_count, outputs, input_count, inputs, tcount,
+@@ -1745,16 +1730,10 @@
+ template <typename Adapter>
+ void InstructionSelectorT<Adapter>::VisitWord32AtomicPairStore(node_t node) {
+   PPCOperandGeneratorT<Adapter> g(this);
+-  // BE では値が (上位, 下位) で渡される(VALUE_HALVES)。(下位, 上位) に戻す。
+-#if defined(V8_TARGET_BIG_ENDIAN)
+-  const int lo = 3, hi = 2;
+-#else
+-  const int lo = 2, hi = 3;
+-#endif
+   InstructionOperand inputs[] = {g.UseUniqueRegister(this->input_at(node, 0)),
+                                  g.UseUniqueRegister(this->input_at(node, 1)),
+-                                 g.UseUniqueRegister(this->input_at(node, lo)),
+-                                 g.UseUniqueRegister(this->input_at(node, hi))};
++                                 g.UseUniqueRegister(this->input_at(node, 2)),
++                                 g.UseUniqueRegister(this->input_at(node, 3))};
+   Emit(kPPC_AtomicPairStore, 0, nullptr, 4, inputs);
+ }
+ 
+--- a/deps/v8/src/compiler/raw-machine-assembler.h
++++ b/deps/v8/src/compiler/raw-machine-assembler.h
+@@ -287,7 +287,8 @@
+     }
+   }
+ 
+-#if defined(V8_TARGET_BIG_ENDIAN)
++// PPC takes (low, high), the order Int64Lowering uses.
++#if defined(V8_TARGET_BIG_ENDIAN) && !V8_TARGET_ARCH_PPC
+ #define VALUE_HALVES value_high, value
+ #else
+ #define VALUE_HALVES value, value_high
+--- a/deps/v8/src/compiler/turboshaft/dataview-lowering-reducer.h
++++ b/deps/v8/src/compiler/turboshaft/dataview-lowering-reducer.h
+@@ -55,6 +55,47 @@
+     }
+   }
+ 
++  OpIndex LoadElement(V<WordPtr> storage, V<WordPtr> index,
++                      MemoryRepresentation rep) {
++#if V8_TARGET_ARCH_PPC && !V8_TARGET_ARCH_PPC64
++    // 750系は4の倍数以外への浮動小数アクセスで例外になる。整数で読む。
++    if (rep == MemoryRepresentation::Float32()) {
++      return __ BitcastWord32ToFloat32(V<Word32>::Cast(
++          LoadElement(storage, index, MemoryRepresentation::Uint32())));
++    }
++    if (rep == MemoryRepresentation::Float64()) {
++      V<Word32> high = V<Word32>::Cast(
++          LoadElement(storage, index, MemoryRepresentation::Uint32()));
++      V<Word32> low =
++          V<Word32>::Cast(LoadElement(storage, __ WordPtrAdd(index, 4),
++                                      MemoryRepresentation::Uint32()));
++      return __ BitcastWord32PairToFloat64(high, low);
++    }
++#endif
++    return __ Load(storage, index,
++                   LoadOp::Kind::MaybeUnaligned(rep).NotLoadEliminable(), rep);
++  }
++
++  void StoreElement(V<WordPtr> storage, V<WordPtr> index, OpIndex value,
++                    MemoryRepresentation rep) {
++#if V8_TARGET_ARCH_PPC && !V8_TARGET_ARCH_PPC64
++    if (rep == MemoryRepresentation::Float32()) {
++      return StoreElement(storage, index, __ BitcastFloat32ToWord32(value),
++                          MemoryRepresentation::Uint32());
++    }
++    if (rep == MemoryRepresentation::Float64()) {
++      StoreElement(storage, index, __ Float64ExtractHighWord32(value),
++                   MemoryRepresentation::Uint32());
++      return StoreElement(storage, __ WordPtrAdd(index, 4),
++                          __ Float64ExtractLowWord32(value),
++                          MemoryRepresentation::Uint32());
++    }
++#endif
++    __ Store(storage, index, value,
++             StoreOp::Kind::MaybeUnaligned(rep).NotLoadEliminable(), rep,
++             WriteBarrierKind::kNoWriteBarrier);
++  }
++
+   OpIndex REDUCE(LoadDataViewElement)(V<Object> object, V<WordPtr> storage,
+                                       V<WordPtr> index,
+                                       V<Word32> is_little_endian,
+@@ -64,10 +105,7 @@
+     const MemoryRepresentation memory_rep =
+         MemoryRepresentation::FromMachineType(machine_type);
+ 
+-    OpIndex value =
+-        __ Load(storage, index,
+-                LoadOp::Kind::MaybeUnaligned(memory_rep).NotLoadEliminable(),
+-                memory_rep);
++    OpIndex value = LoadElement(storage, index, memory_rep);
+ 
+     Variable result = Asm().NewLoopInvariantVariable(
+         RegisterRepresentationForArrayType(element_type));
+@@ -117,9 +155,7 @@
+ 
+     const MemoryRepresentation memory_rep =
+         MemoryRepresentation::FromMachineType(machine_type);
+-    __ Store(storage, index, Asm().GetVariable(value_to_store),
+-             StoreOp::Kind::MaybeUnaligned(memory_rep).NotLoadEliminable(),
+-             memory_rep, WriteBarrierKind::kNoWriteBarrier);
++    StoreElement(storage, index, Asm().GetVariable(value_to_store), memory_rep);
+ 
+     // We need to keep the {object} (either the JSArrayBuffer or the JSDataView)
+     // alive so that the GC will not release the JSArrayBuffer (if there's any)
+--- a/deps/v8/src/compiler/wasm-compiler.cc
++++ b/deps/v8/src/compiler/wasm-compiler.cc
+@@ -3952,6 +3952,20 @@
+     has_simd_ = true;
+   }
+ 
++#if V8_TARGET_ARCH_PPC && !V8_TARGET_ARCH_PPC64
++  // 750系は4の倍数以外への浮動小数アクセスで例外になる。整数で読む。
++  if (type == wasm::kWasmF32) {
++    return gasm_->BitcastInt32ToFloat32(
++        LoadMem(memory, wasm::kWasmI32, MachineType::Uint32(), index, offset,
++                alignment, position));
++  }
++  if (type == wasm::kWasmF64) {
++    return gasm_->BitcastInt64ToFloat64(
++        LoadMem(memory, wasm::kWasmI64, MachineType::Uint64(), index, offset,
++                alignment, position));
++  }
++#endif
++
+   // Wasm semantics throw on OOB. Introduce explicit bounds check and
+   // conditioning when not using the trap handler.
+   BoundsCheckResult bounds_check_result;
+@@ -4032,6 +4046,19 @@
+                                 uintptr_t offset, uint32_t alignment, Node* val,
+                                 wasm::WasmCodePosition position,
+                                 wasm::ValueType type) {
++#if V8_TARGET_ARCH_PPC && !V8_TARGET_ARCH_PPC64
++  if (type == wasm::kWasmF32) {
++    return StoreMem(memory, MachineRepresentation::kWord32, index, offset,
++                    alignment, gasm_->BitcastFloat32ToInt32(val), position,
++                    wasm::kWasmI32);
++  }
++  if (type == wasm::kWasmF64) {
++    return StoreMem(memory, MachineRepresentation::kWord64, index, offset,
++                    alignment, gasm_->BitcastFloat64ToInt64(val), position,
++                    wasm::kWasmI64);
++  }
++#endif
++
+   if (mem_rep == MachineRepresentation::kSimd128) {
+     has_simd_ = true;
+   }
+--- a/deps/v8/src/flags/flag-definitions.h
++++ b/deps/v8/src/flags/flag-definitions.h
+@@ -1477,7 +1477,12 @@
+                   "trace wasm stack switching")
+ DEFINE_INT(wasm_stack_switching_stack_size, V8_DEFAULT_STACK_SIZE_KB,
+            "default size of stacks for wasm stack-switching (in kB)")
+-DEFINE_BOOL(liftoff, true,
++#if V8_TARGET_ARCH_PPC && !V8_TARGET_ARCH_PPC64
++#define V8_LIFTOFF_DEFAULT_BOOL false
++#else
++#define V8_LIFTOFF_DEFAULT_BOOL true
++#endif
++DEFINE_BOOL(liftoff, V8_LIFTOFF_DEFAULT_BOOL,
+             "enable Liftoff, the baseline compiler for WebAssembly")
+ DEFINE_BOOL(liftoff_only, false,
+             "disallow TurboFan compilation for WebAssembly (for testing)")
+--- a/deps/v8/src/wasm/baseline/liftoff-assembler-defs.h
++++ b/deps/v8/src/wasm/baseline/liftoff-assembler-defs.h
+@@ -114,7 +114,7 @@
+ // For the "WasmLiftoffFrameSetup" builtin.
+ constexpr Register kLiftoffFrameSetupFunctionReg = r7;
+ 
+-#elif V8_TARGET_ARCH_PPC64
++#elif V8_TARGET_ARCH_PPC || V8_TARGET_ARCH_PPC64
+ 
+ constexpr RegList kLiftoffAssemblerGpCacheRegs = {r3, r4,  r5,  r6,  r7, r8,
+                                                   r9, r10, r11, r15, cp};
+--- a/deps/v8/src/wasm/baseline/liftoff-assembler.cc
++++ b/deps/v8/src/wasm/baseline/liftoff-assembler.cc
+@@ -2,6 +2,8 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
++#if !V8_TARGET_ARCH_PPC || V8_TARGET_ARCH_PPC64
++
+ #include "src/wasm/baseline/liftoff-assembler.h"
+ 
+ #include <sstream>
+@@ -1237,3 +1239,5 @@
+ #endif
+ 
+ }  // namespace v8::internal::wasm
++
++#endif  // !V8_TARGET_ARCH_PPC || V8_TARGET_ARCH_PPC64
+--- a/deps/v8/src/wasm/baseline/liftoff-compiler.cc
++++ b/deps/v8/src/wasm/baseline/liftoff-compiler.cc
+@@ -4,6 +4,28 @@
+ 
+ #include "src/wasm/baseline/liftoff-compiler.h"
+ 
++#if V8_TARGET_ARCH_PPC && !V8_TARGET_ARCH_PPC64
++// The PPC Liftoff port keeps i64 in single registers, so 32-bit PPC bails out
++// and every function is compiled by TurboFan.
++#include "src/wasm/wasm-debug.h"
++
++namespace v8::internal::wasm {
++
++WasmCompilationResult ExecuteLiftoffCompilation(CompilationEnv*,
++                                                const FunctionBody&,
++                                                const LiftoffOptions&) {
++  return {};
++}
++
++std::unique_ptr<DebugSideTable> GenerateLiftoffDebugSideTable(
++    const WasmCode*) {
++  UNIMPLEMENTED();
++}
++
++}  // namespace v8::internal::wasm
++
++#else
++
+ #include "src/base/enum-set.h"
+ #include "src/base/optional.h"
+ #include "src/codegen/assembler-inl.h"
+@@ -8770,3 +8792,5 @@
+ }
+ 
+ }  // namespace v8::internal::wasm
++
++#endif  // V8_TARGET_ARCH_PPC && !V8_TARGET_ARCH_PPC64
+--- a/deps/v8/src/wasm/baseline/parallel-move.cc
++++ b/deps/v8/src/wasm/baseline/parallel-move.cc
+@@ -2,6 +2,8 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
++#if !V8_TARGET_ARCH_PPC || V8_TARGET_ARCH_PPC64
++
+ #include "src/wasm/baseline/parallel-move.h"
+ 
+ #include "src/wasm/baseline/liftoff-assembler-inl.h"
+@@ -83,3 +85,5 @@
+ }
+ 
+ }  // namespace v8::internal::wasm
++
++#endif  // !V8_TARGET_ARCH_PPC || V8_TARGET_ARCH_PPC64
+--- a/deps/v8/src/wasm/jump-table-assembler.cc
++++ b/deps/v8/src/wasm/jump-table-assembler.cc
+@@ -442,7 +442,7 @@
+   DCHECK_EQ(offset, pc_offset());
+ }
+ 
+-#elif V8_TARGET_ARCH_PPC64
++#elif V8_TARGET_ARCH_PPC || V8_TARGET_ARCH_PPC64
+ void JumpTableAssembler::EmitLazyCompileJumpSlot(uint32_t func_index,
+                                                  Address lazy_compile_target) {
+   int start = pc_offset();
+@@ -481,6 +481,9 @@
+   NopBytes(kFarJumpTableSlotSize - 8 - used);
+   CHECK_EQ(reinterpret_cast<Address>(pc_) & 0x7, 0);  // Alignment
+   dp(target);
++#if !V8_TARGET_ARCH_PPC64
++  dp(0);  // Pad the 8-byte target field.
++#endif
+ }
+ 
+ // static
+--- a/deps/v8/src/wasm/jump-table-assembler.h
++++ b/deps/v8/src/wasm/jump-table-assembler.h
+@@ -212,6 +212,11 @@
+   static constexpr int kJumpTableSlotSize = 1 * kInstrSize;
+   static constexpr int kFarJumpTableSlotSize = 12 * kInstrSize;
+   static constexpr int kLazyCompileTableSlotSize = 12 * kInstrSize;
++#elif V8_TARGET_ARCH_PPC
++  static constexpr int kJumpTableLineSize = 32;
++  static constexpr int kJumpTableSlotSize = 1 * kInstrSize;
++  static constexpr int kFarJumpTableSlotSize = 8 * kInstrSize;
++  static constexpr int kLazyCompileTableSlotSize = 6 * kInstrSize;
+ #elif V8_TARGET_ARCH_MIPS
+   static constexpr int kJumpTableLineSize = 8 * kInstrSize;
+   static constexpr int kJumpTableSlotSize = 8 * kInstrSize;
+--- a/deps/v8/src/wasm/wasm-linkage.h
++++ b/deps/v8/src/wasm/wasm-linkage.h
+@@ -130,7 +130,7 @@
+ 
+ #endif
+ 
+-#if V8_TARGET_ARCH_PPC64
++#if V8_TARGET_ARCH_PPC || V8_TARGET_ARCH_PPC64
+ // Platforms where a Floating Point value is represented in Double Precision
+ // format in a FP register.
+ constexpr bool kIsFpAlwaysDouble = true;
+--- a/src/node.cc
++++ b/src/node.cc
+@@ -834,11 +834,9 @@
+   }
+ 
+   // Support stable Phase 5 WebAssembly proposals
+-#if !defined(__powerpc__) || defined(__powerpc64__)  // WebAssembly is disabled on PPC32
+   v8_args.emplace_back("--experimental-wasm-imported-strings");
+   v8_args.emplace_back("--experimental-wasm-memory64");
+   v8_args.emplace_back("--experimental-wasm-exnref");
+-#endif
+ 
+ #ifdef __POSIX__
+   // Block SIGPROF signals when sleeping in epoll_wait/kevent/etc.  Avoids the
+--- a/tools/v8_gypfiles/features.gypi
++++ b/tools/v8_gypfiles/features.gypi
+@@ -335,7 +335,7 @@
+     # executed as standard JavaScript instead.
+     # Sets -dV8_ENABLE_WEBASSEMBLY.
+     # ppc32(Wii): WASMは jump-table-assembler.h が ppc32 を持たないため不可。
+-    'v8_enable_webassembly%': 0,
++    'v8_enable_webassembly%': 1,
+ 
+     # Enable advanced BigInt algorithms, costing about 10-30 KiB binary size
+     # depending on platform.
