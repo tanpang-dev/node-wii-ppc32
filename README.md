@@ -5,19 +5,23 @@ Prebuilt Node.js 22.23.4 for Wii Linux PPC32 big-endian.
 This project distributes a standalone `node` executable. It does not require
 building Node.js on the Wii.
 
-## Current Build: `jit-r4`
+## Current Build: `jit-r5`
 
-`node-v22.23.4-wii-ppc32-jit-r4` is the `jit-r3` port rebased from Node.js
-22.11.0 to **22.23.4**, the October 2026 security release. 22.11.0 is missing
-a year of upstream security fixes, including the 2026-10-21 TLS, DNS and
-Brotli fixes. The bundled root certificates also no longer include the emSign
-roots affected by the eMudhra intermediate key compromise (CVE-2026-111943).
+`node-v22.23.4-wii-ppc32-jit-r5` is `jit-r4` with **WebAssembly enabled** and
+several numeric and atomic bugs fixed. Node.js itself is unchanged at 22.23.4.
 
-Node.js 22 stays on V8 12.4 for its whole life, so every PPC32 patch applies
-unchanged. One new patch is needed: since 22.12, Node passes WebAssembly
-feature flags to V8 at startup, and a V8 built without WebAssembly rejects
-them with `bad option` and exits. `0008-node-skip-wasm-flags-ppc32.patch`
-skips those flags on PPC32.
+- `WebAssembly` works, and so does the built-in `fetch`, which needs it.
+  See [WebAssembly](#webassembly) for what does not work.
+- `Atomics` on 8-bit and 16-bit arrays no longer crashes the process.
+- `Math.sqrt` of very small numbers is correct. `jit-r4` returned `NaN` for
+  subnormal inputs such as `1e-310`.
+- `DataView` floats at unaligned offsets are reliable. The CPU cannot do these
+  accesses itself and leaves them to the kernel. On a Wii running a custom
+  7.3.1 kernel, `jit-r4` got about 1 in 1,700 test iterations wrong, and a small C
+  program showed the same corruption, so the fault is in that kernel. `jit-r5`
+  uses integer accesses instead, which the CPU handles.
+- Generated code no longer uses `isel`. The 750CL lacks it, so on earlier
+  builds the Linux kernel had to emulate each one.
 
 It runs with **V8 JIT enabled**, including the Sparkplug baseline tier, and
 with the fast API call fix from `jit-r3`.
@@ -25,17 +29,11 @@ with the fast API call fix from `jit-r3`.
 The 750CL (Broadway) CPU is missing instructions that V8's PPC backend assumes,
 and V8 removed its PPC 32-bit code paths in 2024. This build restores those
 code paths and substitutes the missing instructions in the code generator,
-rather than working around the symptoms in JavaScript. As a result:
+rather than working around the symptoms in JavaScript.
 
-- `Math.sqrt` and the rounding functions work. The previous `jitless-r2` build
-  crashes with SIGILL on `Math.sqrt`.
-- The native `Buffer` string converters work, so the `lib/buffer.js` fallback
-  that `jitless-r2` needed is gone.
-- Compute-bound JavaScript is several times faster (see Measurements).
-
-The binary SHA-256 is recorded in `SHA256SUMS.node-v22.23.4-wii-ppc32-jit-r4`.
+The binary SHA-256 is recorded in `SHA256SUMS.node-v22.23.4-wii-ppc32-jit-r5`.
 The complete source change against the 22.23.4 tarball is
-`patches/node-v22.23.4-wii-ppc32-jit-r4.patch`; the numbered patches describe
+`patches/node-v22.23.4-wii-ppc32-jit-r5.patch`; the numbered patches describe
 the individual changes.
 
 This repository distributes a tested binary and the patches used to produce it.
@@ -50,9 +48,9 @@ verify each chunk separately:
 ```sh
 git clone --depth 1 --filter=blob:none --no-checkout --branch chunks https://github.com/tanpang-dev/node-wii-ppc32.git node22-chunks
 cd node22-chunks
-git show HEAD:install-jit-from-chunks-r4.sh > install-jit-from-chunks-r4.sh
-chmod 755 install-jit-from-chunks-r4.sh
-./install-jit-from-chunks-r4.sh /root/node22-jit-r4
+git show HEAD:install-jit-from-chunks-r5.sh > install-jit-from-chunks-r5.sh
+chmod 755 install-jit-from-chunks-r5.sh
+./install-jit-from-chunks-r5.sh /root/node22-jit-r5
 ```
 
 The installer retries each missing chunk, verifies every chunk, verifies the
@@ -60,6 +58,29 @@ combined gzip file and the final executable, then runs a self-test. It does not
 replace the system Node.js installation.
 
 ## Verification
+
+`jit-r5` was validated on Wii Linux (PowerPC 750CL, 729 MHz, 74 MB RAM) and on
+Wii U Linux (Espresso, 2 GB RAM). "Same results" below means the same as Node.js
+on an Apple silicon Mac.
+
+- Every WebAssembly 1.0 numeric instruction, sign extension, saturating
+  conversion, load and store: 207 checks, same results on both consoles
+- 32-bit, 64-bit, 8-bit and 16-bit WebAssembly atomics
+- `Atomics` on every typed array, with four threads updating the same words.
+  On the Wii this ran with fewer iterations, because the full run is too slow
+- `Math.sqrt` over the whole exponent range, same results
+- Unaligned floats, no errors. `DataView`: 12 million iterations on the Wii and
+  29 million on the Wii U. WebAssembly: 6 million and 15 million
+- `crypto`, `zlib`, Brotli, `Buffer`, BigInt, 300,000 fast API calls
+- Wii U only: `npm install` of a real package, `fetch` over HTTPS, 200
+  consecutive POST round trips, and the `hash-wasm` npm package
+
+The generated builtin code was checked with `objdump`: of 693,776 instructions, the
+only ones the 750CL lacks are vector saves (`lxvx`, `stxvx`), which are skipped
+at run time on a CPU without them.
+
+Speed on the Wii U is about the same as `jit-r4`. A floating-point benchmark
+was about 4% slower, and resident memory is about 4 MB higher.
 
 `jit-r4` was validated on Wii Linux (PowerPC 750CL, 729 MHz, 73 MB RAM):
 
@@ -73,8 +94,8 @@ replace the system Node.js installation.
 - TurboFan `switch` jump tables and regular expressions
 - 300,000 fast API calls and 20,000 module resolution stats
 
-The generated builtin code was checked with `objdump`: 654,976 instructions
-contain none that the 750CL lacks.
+The generated builtin code was checked with `objdump`. The check missed `isel`:
+`jit-r4` contains 450 of them, which the Linux kernel emulates.
 
 Steady-state timings are in the same range as `jit-r3`, with one exception:
 the regular expression benchmark measured 516 and 971 ms against 295 and
@@ -193,21 +214,36 @@ succeeds without `--no-turbo-fast-api-calls`.
 | `0007-v8-fast-api-call-ppc32-abi.patch` | Passes `v8::Local<T>` to fast API callbacks the way the PPC32 SysV C++ ABI expects. Without it, `npm install` crashes non-deterministically. |
 | `0005-build-cross-and-openssl-ppc.patch` | Cross-build configuration, and the missing OpenSSL `linux-ppc` branch. Without it, the arch selection falls back to `linux-x86_64` and bakes `-DL_ENDIAN` into a big-endian target. |
 | `0008-node-skip-wasm-flags-ppc32.patch` | Skips the WebAssembly feature flags Node passes to V8 at startup since 22.12. WebAssembly is disabled on PPC32, and V8 rejects the unknown flags with `bad option`. |
+| `0009-enable-webassembly-ppc32.patch` | Enables WebAssembly, replacing `0008`: PPC32 jump tables, TurboFan in place of Liftoff, and little-endian 64-bit atomics. Also fixes 8/16-bit atomics, `extsw`, float to unsigned conversion, unaligned floats, `isel` and `sqrt` of very small numbers. |
 
 The numbered patches `0001`-`0007` were written against 22.11.0 and apply to
 22.23.4 unchanged.
 
 ## WebAssembly
 
-WebAssembly is disabled. Liftoff's PPC implementation assumes an i64 fits in one
-register, but PPC32 sets `kNeedI64RegPair`, so every 64-bit operation needs a
-register pair. The PPC file is 2979 lines against ia32's 4985, and that gap is
-the work. `jump-table-assembler` has no PPC32 branch either.
+WebAssembly is enabled since `jit-r5`. V8's baseline WebAssembly compiler,
+Liftoff, is not ported: its PPC implementation assumes an i64 fits in one
+register. Every function is compiled by TurboFan instead, so large modules take
+longer to start.
 
-SIMD is not the obstacle. `SupportsWasmSimd128()` already requires `PPC_9_PLUS`,
-so the 750CL reports no SIMD support and modules that avoid it would still run.
+Known limits:
+
+- **Some packages do not work because their JavaScript glue assumes a
+  little-endian host.** WebAssembly memory is little-endian, but typed arrays
+  such as `Int32Array` use the CPU's byte order, which is big-endian here.
+  `sql.js` fails for this reason. Its WebAssembly code itself is fine: it gives
+  correct results once the glue is corrected.
+- **This build has no ICU**, so `new TextDecoder(..., { fatal: true })` throws.
+  `brotli-wasm` fails on that.
+- **SIMD is not supported.** The CPU has no suitable instructions.
+- **64-bit atomics are not atomic across threads**, in `Atomics` and in
+  WebAssembly. The CPU has no 64-bit atomic instruction.
+- WebAssembly breakpoints in the debugger do not work. They need Liftoff.
 
 ## Previous Builds
+
+`node-v22.23.4-wii-ppc32-jit-r4` is the same Node.js version without
+WebAssembly. Its installer is `install-jit-from-chunks-r4.sh`.
 
 `node-v22.11.0-wii-ppc32-jit-r3` is the same port on Node.js 22.11.0. It lacks
 the upstream security fixes since then. Its installer is
