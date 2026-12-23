@@ -1,0 +1,363 @@
+--- a/configure.py
++++ b/configure.py
+@@ -2105,7 +2105,7 @@
+     error(f'Could not read U_ICU_VERSION_SHORT version from {uvernum_h}')
+   elif int(icu_ver_major) < icu_versions['minimum_icu']:
+     error(f"icu4c v{icu_ver_major}.x is too old, v{icu_versions['minimum_icu']}.x or later is required.")
+-  icu_endianness = sys.byteorder[0]
++  icu_endianness = 'b' if o['variables']['target_arch'] == 'ppc' else sys.byteorder[0]
+   o['variables']['icu_ver_major'] = icu_ver_major
+   o['variables']['icu_endianness'] = icu_endianness
+   icu_data_file_l = f'icudt{icu_ver_major}l.dat' # LE filename
+--- a/deps/v8/src/codegen/external-reference.cc
++++ b/deps/v8/src/codegen/external-reference.cc
+@@ -711,6 +711,13 @@
+       reinterpret_cast<Address>(&double_one_half_constant));
+ }
+ 
++// 64bitのアトミック命令が無いppc32で、更新どうしを直列化するロック。
++static uint32_t atomic64_lock = 0;
++
++ExternalReference ExternalReference::address_of_atomic64_lock() {
++  return ExternalReference(reinterpret_cast<Address>(&atomic64_lock));
++}
++
+ ExternalReference ExternalReference::address_of_the_hole_nan() {
+   return ExternalReference(
+       reinterpret_cast<Address>(&double_the_hole_nan_constant));
+--- a/deps/v8/src/codegen/external-reference.h
++++ b/deps/v8/src/codegen/external-reference.h
+@@ -124,6 +124,7 @@
+   V(address_of_runtime_stats_flag, "TracingFlags::runtime_stats")              \
+   V(address_of_shared_string_table_flag, "v8_flags.shared_string_table")       \
+   V(address_of_the_hole_nan, "the_hole_nan")                                   \
++  V(address_of_atomic64_lock, "atomic64_lock")                                 \
+   V(address_of_uint32_bias, "uint32_bias")                                     \
+   V(allocate_and_initialize_external_pointer_table_entry,                      \
+     "AllocateAndInitializeExternalPointerTableEntry")                          \
+--- a/deps/v8/src/codegen/ppc/macro-assembler-ppc.cc
++++ b/deps/v8/src/codegen/ppc/macro-assembler-ppc.cc
+@@ -1324,6 +1324,25 @@
+ }
+ 
+ #if !V8_TARGET_ARCH_PPC64
++void MacroAssembler::LockAtomic64() {
++  Label retry;
++  Move(ip, ExternalReference::address_of_atomic64_lock());
++  bind(&retry);
++  lwarx(r0, MemOperand(r0, ip));
++  cmpwi(r0, Operand::Zero());
++  bne(&retry);
++  li(r0, Operand(1));
++  stwcx(r0, MemOperand(r0, ip));
++  bne(&retry, cr0);
++  sync();
++}
++
++void MacroAssembler::UnlockAtomic64() {
++  sync();
++  li(r0, Operand::Zero());
++  stw(r0, MemOperand(ip));
++}
++
+ void MacroAssembler::ConvertDoubleToUint32(Register dst, DoubleRegister src) {
+   DCHECK_NE(src, kScratchDoubleReg);
+   Label big, done;
+--- a/deps/v8/src/codegen/ppc/macro-assembler-ppc.h
++++ b/deps/v8/src/codegen/ppc/macro-assembler-ppc.h
+@@ -68,6 +68,11 @@
+                       DoubleRegister cst, Register gpr);
+ 
+ #if !V8_TARGET_ARCH_PPC64
++  // 64bitアトミックの更新を囲むロック。r0とipを壊し、ipは解放まで使えない。
++  // shortcut: プロセスに1つのスピンロック。競合が性能問題になったら番地で分割。
++  void LockAtomic64();
++  void UnlockAtomic64();
++
+   // fctiwuz の代わり (750系は非搭載)。範囲外ならFPSCRのVXCVIを立てる。
+   void ConvertDoubleToUint32(Register dst, DoubleRegister src);
+ #endif
+--- a/deps/v8/src/common/globals.h
++++ b/deps/v8/src/common/globals.h
+@@ -400,7 +400,7 @@
+ #if V8_TARGET_ARCH_ARM64 || V8_TARGET_ARCH_LOONG64
+ // ARM64 and Loong64 only supports direct calls within a 128 MB range.
+ constexpr uint32_t kDefaultMaxWasmCodeSpaceSizeMb = 128;
+-#elif V8_TARGET_ARCH_PPC64
++#elif V8_TARGET_ARCH_PPC || V8_TARGET_ARCH_PPC64
+ // Branches only take 26 bits.
+ constexpr uint32_t kDefaultMaxWasmCodeSpaceSizeMb = 32;
+ #else
+--- a/deps/v8/src/compiler/backend/ppc/code-generator-ppc.cc
++++ b/deps/v8/src/compiler/backend/ppc/code-generator-ppc.cc
+@@ -825,14 +825,19 @@
+     }
+   };
+   auto store_pair = [&](Register lo, Register hi) {
++    // Atomic loads do not take the lock, so store all 8 bytes at once.
++    __ subi(sp, sp, Operand(kDoubleSize));
+     if (is_wasm_on_be(info()->IsWasm())) {
+       __ li(r0, Operand(4));
+-      __ stwbrx(lo, MemOperand(r0, kScratchReg));
+-      __ stwbrx(hi, MemOperand(kScratchReg, r0));
++      __ stwbrx(lo, MemOperand(r0, sp));
++      __ stwbrx(hi, MemOperand(sp, r0));
+     } else {
+-      __ stw(hi, MemOperand(kScratchReg, 0));
+-      __ stw(lo, MemOperand(kScratchReg, 4));
++      __ stw(hi, MemOperand(sp, 0));
++      __ stw(lo, MemOperand(sp, 4));
+     }
++    __ lfd(kScratchDoubleReg, MemOperand(sp));
++    __ addi(sp, sp, Operand(kDoubleSize));
++    __ stfd(kScratchDoubleReg, MemOperand(kScratchReg));
+   };
+ #endif
+ 
+@@ -2208,24 +2213,28 @@
+           i.InputRegister(2), i.OutputRegister());
+       break;
+ #if !V8_TARGET_ARCH_PPC64
+-    // --- 64bitアトミック(ppc32では非アトミック; 上のコメント参照) ---------
++    // --- 64bitアトミック(ppc32に命令は無く、更新はLockAtomic64で直列化) ---
+     // BEのため 上位=+0 / 下位=+4。
+     case kPPC_AtomicPairLoad: {
+       Register base = i.InputRegister(0);
+       Register index = i.InputRegister(1);
+-      __ add(kScratchReg, base, index);
+-      if (instr->OutputCount() > 1) {
+-        __ lwz(i.OutputRegister(1), MemOperand(kScratchReg, 0));  // 上位
+-      }
+-      __ lwz(i.OutputRegister(0), MemOperand(kScratchReg, 4));    // 下位
++      // 8バイト境界のlfdは1回で読めるので、ロックは要らない。
++      __ lfdx(kScratchDoubleReg, MemOperand(base, index));
++      __ sync();
++      Register lo = i.OutputRegister(0);
++      __ MovDoubleToInt64(instr->OutputCount() > 1 ? i.OutputRegister(1) : r0,
++                          lo, kScratchDoubleReg);
+       break;
+     }
+     case kPPC_AtomicPairStore: {
+       Register base = i.InputRegister(0);
+       Register index = i.InputRegister(1);
+-      __ add(kScratchReg, base, index);
+-      __ stw(i.InputRegister(3), MemOperand(kScratchReg, 0));  // 上位
+-      __ stw(i.InputRegister(2), MemOperand(kScratchReg, 4));  // 下位
++      // 読む側はロックしないので、stfdで一度に書く。
++      __ MovInt64ToDouble(kScratchDoubleReg, i.InputRegister(3),
++                          i.InputRegister(2));
++      __ LockAtomic64();
++      __ stfdx(kScratchDoubleReg, MemOperand(base, index));
++      __ UnlockAtomic64();
+       break;
+     }
+ #define ATOMIC_PAIR_BINOP(op_lo, op_hi)                                  \
+@@ -2239,10 +2248,12 @@
+     Register new_lo = i.TempRegister(0);                                 \
+     Register new_hi = i.TempRegister(1);                                 \
+     __ add(kScratchReg, base, index);                                    \
++    __ LockAtomic64();                                                   \
+     load_pair(old_lo, old_hi);                                           \
+     op_lo;                                                               \
+     op_hi;                                                               \
+     store_pair(new_lo, new_hi);                                          \
++    __ UnlockAtomic64();                                                 \
+     break;                                                               \
+   }
+     case kPPC_AtomicPairAdd:
+@@ -2267,8 +2278,10 @@
+       Register val_lo = i.InputRegister(2);
+       Register val_hi = i.InputRegister(3);
+       __ add(kScratchReg, base, index);
++      __ LockAtomic64();
+       load_pair(i.OutputRegister(0), i.OutputRegister(1));
+       store_pair(val_lo, val_hi);
++      __ UnlockAtomic64();
+       break;
+     }
+     case kPPC_AtomicPairCompareExchange: {
+@@ -2282,6 +2295,7 @@
+       Register old_lo = i.OutputRegister(0);
+       Register old_hi = i.OutputRegister(1);
+       __ add(kScratchReg, base, index);
++      __ LockAtomic64();
+       load_pair(old_lo, old_hi);
+       __ cmp(old_hi, exp_hi);
+       __ bne(&exit);
+@@ -2289,6 +2303,7 @@
+       __ bne(&exit);
+       store_pair(new_lo, new_hi);
+       __ bind(&exit);
++      __ UnlockAtomic64();
+       break;
+     }
+ #endif  // !V8_TARGET_ARCH_PPC64
+--- a/deps/v8/src/compiler/backend/ppc/instruction-selector-ppc.cc
++++ b/deps/v8/src/compiler/backend/ppc/instruction-selector-ppc.cc
+@@ -1686,7 +1686,7 @@
+ 
+ #if !V8_TARGET_ARCH_PPC64
+ namespace {
+-// 64bitアトミック(ppc32では非アトミック。code-generator側のコメント参照)。
++// 64bitアトミック(ppc32に命令は無い。code-generator側のコメント参照)。
+ // 入力: base, index, 値... / 出力: projection0=下位, projection1=上位
+ template <typename Adapter>
+ void VisitAtomicPair(InstructionSelectorT<Adapter>* selector,
+--- a/deps/v8/src/wasm/wasm-code-manager.h
++++ b/deps/v8/src/wasm/wasm-code-manager.h
+@@ -493,7 +493,8 @@
+ class V8_EXPORT_PRIVATE NativeModule final {
+  public:
+ #if V8_TARGET_ARCH_X64 || V8_TARGET_ARCH_S390X || V8_TARGET_ARCH_ARM64 || \
+-    V8_TARGET_ARCH_PPC64 || V8_TARGET_ARCH_LOONG64 || V8_TARGET_ARCH_RISCV64
++    V8_TARGET_ARCH_PPC || V8_TARGET_ARCH_PPC64 || V8_TARGET_ARCH_LOONG64 ||  \
++    V8_TARGET_ARCH_RISCV64
+   static constexpr bool kNeedsFarJumpsBetweenCodeSpaces = true;
+ #else
+   static constexpr bool kNeedsFarJumpsBetweenCodeSpaces = false;
+--- a/lib/internal/process/pre_execution.js
++++ b/lib/internal/process/pre_execution.js
+@@ -107,6 +107,7 @@
+   setupWarningHandler();
+   setupUndici();
+   setupWebCrypto();
++  setupWasmViews(isMainThread);
+   setupSQLite();
+   setupWebStorage();
+   setupCustomEvent();
+@@ -404,6 +405,12 @@
+                          }, 'crypto') });
+ 
+   }
++}
++
++function setupWasmViews(isMainThread) {
++  if (!internalBinding('os').isBigEndian || typeof WebAssembly === 'undefined' ||
++      process.env.NODE_WASM_NATIVE_ENDIAN_VIEWS === '1') return;
++  require('internal/wasm_le_views').setupWasmLittleEndianViews(isMainThread);
+ }
+ 
+ function setupSQLite() {
+--- a/lib/internal/wasm_le_views.js
++++ b/lib/internal/wasm_le_views.js
+@@ -0,0 +1,120 @@
++'use strict';
++// ビッグエンディアン機で、WebAssembly.Memory を見る型付き配列だけをリトルエンディアンとして扱う。
++// 普通の ArrayBuffer を見る配列はそのまま。
++const { apply, construct, get: rget, set: rset, getOwnPropertyDescriptor: gopd } = Reflect;
++const wasmBuffers = new WeakSet(), targets = new WeakMap(), TA = Object.getPrototypeOf(Int8Array);
++let installed = false; // 使わないプログラムに影響しないよう、最初に触れたときに入れる
++const isIndex = p => typeof p === 'string' && p.length > 0 && (p.charCodeAt(0) - 48) >>> 0 < 10 && String(p >>> 0) === p;
++
++function install(name) {
++  const Native = globalThis[name], proto = Native.prototype, size = Native.BYTES_PER_ELEMENT, kind = name.slice(0, -5);
++  const getEl = DataView.prototype['get' + kind], setEl = DataView.prototype['set' + kind];
++  const view = t => new DataView(t.buffer, t.byteOffset, t.byteLength);
++  // LE のバイト列 <-> この機械の並びの新しい配列
++  const toNative = t => { const d = view(t), r = new Native(t.length); for (let i = 0; i < r.length; i++) r[i] = apply(getEl, d, [i * size, true]); return r; };
++  const toLE = a => { const r = new Native(a.length), d = view(r); for (let i = 0; i < a.length; i++) apply(setEl, d, [i * size, a[i], true]); return r; };
++  const own = {
++    set: t => (src, off) => { const s = targets.get(src); t.set(s && s.constructor === t.constructor ? s : toLE(Native.from(src)), off); },
++    fill: (t, self) => (v, ...r) => { t.fill(toLE([v])[0], ...r); return self; },
++    copyWithin: (t, self) => (...r) => { t.copyWithin(...r); return self; },
++    subarray: t => (...r) => wrap(t.subarray(...r)),
++    slice: t => (...r) => toNative(t.subarray(...r)),
++  };
++  for (const n of ['sort', 'reverse']) own[n] = (t, self) => (...r) => { t.set(toLE(toNative(t)[n](...r))); return self; };
++  for (const n of ['values', 'keys', 'entries', Symbol.iterator]) own[n] = (t, self) => () => Array.prototype[n].call(self);
++  const wrap = t => {
++    const d = view(t);
++    Object.defineProperty(t, 'constructor', { value: Native, configurable: true }); // subarray 等の内部処理用
++    const self = new Proxy(t, {
++      get(_, p) {
++        if (isIndex(p)) return p < t.length ? apply(getEl, d, [p * size, true]) : undefined;
++        if (Object.hasOwn(own, p)) return own[p](t, self);
++        if (p === 'constructor') return Wrapped;
++        const v = rget(t, p, t);
++        return typeof v === 'function' && Object.hasOwn(TA.prototype, p) ? (...r) => apply(v, toNative(t), r) : v;
++      },
++      set(_, p, v) {
++        if (!isIndex(p)) return rset(t, p, v, t);
++        if (p < t.length) apply(setEl, d, [p * size, v, true]); else if (kind.startsWith('Big')) BigInt(v); else +v;
++        return true;
++      },
++      getOwnPropertyDescriptor(_, p) { const e = gopd(t, p); if (e && isIndex(p)) e.value = apply(getEl, d, [p * size, true]); return e; },
++      defineProperty(_, p, e) { if (isIndex(p) && 'value' in e) return p < t.length && (self[p] = e.value, true); return Reflect.defineProperty(t, p, e); },
++    });
++    targets.set(self, t);
++    return self;
++  };
++  const Wrapped = new Proxy(Native, { construct(C, args, nt) {
++    const t = construct(C, args, nt === Wrapped ? C : nt);
++    // 開始位置つきの Uint16Array は、es-module-lexer 等が自分で並びを直して書き込む形なので触らない。
++    if (wasmBuffers.has(args[0])) return kind === 'Uint16' && args[1] !== undefined ? t : wrap(t);
++    // Emscripten の動的リンクは、wasm ファイルの先頭 "\0asm" を Uint32Array で調べる。
++    return kind === 'Uint32' && args[0] instanceof ArrayBuffer && t[0] === 0x0061736d ? wrap(t) : t;
++  } });
++  Object.defineProperty(proto, 'constructor', { value: Wrapped, writable: true, configurable: true });
++  Object.defineProperty(globalThis, name, { value: Wrapped, writable: true, configurable: true });
++}
++
++// 補正した配列はそのままでは Atomics に渡せないので、中の配列へ並びを直して渡す。
++function wrapAtomics() {
++  const swap = (t, v) => {
++    const d = new DataView(new ArrayBuffer(8)), kind = t[Symbol.toStringTag].slice(0, -5);
++    apply(d['set' + kind], d, [0, v]);
++    return apply(d['get' + kind], d, [0, true]);
++  };
++  const toInt = (t, v) => (typeof t[0] === 'bigint' ? BigInt(v) : Math.trunc(+v) || 0);
++  const replace = (name, make) => {
++    const native = Atomics[name];
++    if (native === undefined) return;
++    const f = make(native);
++    const wrapped = { [name](ta, i, v, w) {
++      const t = targets.get(ta);
++      return t === undefined ? native(ta, i, v, w) : f(t, i, v, w);
++    } }[name];
++    Object.defineProperty(wrapped, 'length', { value: native.length, configurable: true });
++    Object.defineProperty(Atomics, name, { value: wrapped, writable: true, configurable: true });
++  };
++  const { compareExchange, load } = Atomics;
++  replace('load', (f) => (t, i) => swap(t, f(t, i)));
++  replace('store', (f) => (t, i, v) => { const n = toInt(t, v); f(t, i, swap(t, n)); return n; });
++  for (const n of ['and', 'or', 'xor', 'exchange']) replace(n, (f) => (t, i, v) => swap(t, f(t, i, swap(t, toInt(t, v)))));
++  for (const [n, sign] of [['add', 1], ['sub', -1]]) {
++    replace(n, () => (t, i, v) => {
++      const d = toInt(t, v);
++      for (;;) {
++        const old = load(t, i), value = swap(t, old);
++        const next = typeof d === 'bigint' ? value + BigInt(sign) * d : value + sign * (d % 2 ** 32 || 0);
++        if (compareExchange(t, i, old, swap(t, next)) === old) return value;
++      }
++    });
++  }
++  replace('compareExchange', (f) => (t, i, a, b) => swap(t, f(t, i, swap(t, toInt(t, a)), swap(t, toInt(t, b)))));
++  for (const n of ['wait', 'waitAsync']) replace(n, (f) => (t, i, v, ms) => f(t, i, swap(t, toInt(t, v)), ms));
++  replace('notify', (f) => f);
++}
++
++function installAll() {
++  if (installed) return;
++  installed = true;
++  for (const n of ['Int16', 'Uint16', 'Int32', 'Uint32', 'Float32', 'Float64', 'BigInt64', 'BigUint64']) install(n + 'Array');
++  wrapAtomics();
++}
++
++function setupWasmLittleEndianViews(isMainThread) {
++  const bufferGetter = gopd(WebAssembly.Memory.prototype, 'buffer');
++  Object.defineProperty(WebAssembly.Memory.prototype, 'buffer', { ...bufferGetter, get() {
++    installAll();
++    const b = apply(bufferGetter.get, this, []); wasmBuffers.add(b); return b;
++  } });
++  // Worker は WebAssembly に触れずに Memory を受け取れるので、先に入れておく。
++  if (!isMainThread) { installAll(); return; }
++  // `new Int32Array(memory.buffer)` は buffer より先にコンストラクターが決まるので、WebAssembly に触れた時点で入れる。
++  const global = gopd(globalThis, 'WebAssembly');
++  const settle = (value) => { Object.defineProperty(globalThis, 'WebAssembly', { ...global, value }); installAll(); };
++  Object.defineProperty(globalThis, 'WebAssembly', {
++    configurable: true, enumerable: global.enumerable,
++    get() { settle(global.value); return global.value; }, set: settle,
++  });
++}
++
++module.exports = { setupWasmLittleEndianViews };

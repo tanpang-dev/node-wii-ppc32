@@ -5,23 +5,32 @@ Prebuilt Node.js 22.23.4 for Wii Linux PPC32 big-endian.
 This project distributes a standalone `node` executable. It does not require
 building Node.js on the Wii.
 
-## Current Build: `jit-r5`
+## Current Build: `jit-r6`
 
-`node-v22.23.4-wii-ppc32-jit-r5` is `jit-r4` with **WebAssembly enabled** and
-several numeric and atomic bugs fixed. Node.js itself is unchanged at 22.23.4.
+`jit-r6` comes in two variants, built from the same source. Node.js itself is
+unchanged at 22.23.4.
 
-- `WebAssembly` works, and so does the built-in `fetch`, which needs it.
-  See [WebAssembly](#webassembly) for what does not work.
-- `Atomics` on 8-bit and 16-bit arrays no longer crashes the process.
-- `Math.sqrt` of very small numbers is correct. `jit-r4` returned `NaN` for
-  subnormal inputs such as `1e-310`.
-- `DataView` floats at unaligned offsets are reliable. The CPU cannot do these
-  accesses itself and leaves them to the kernel. On a Wii running a custom
-  7.3.1 kernel, `jit-r4` got about 1 in 1,700 test iterations wrong, and a small C
-  program showed the same corruption, so the fault is in that kernel. `jit-r5`
-  uses integer accesses instead, which the CPU handles.
-- Generated code no longer uses `isel`. The 750CL lacks it, so on earlier
-  builds the Linux kernel had to emulate each one.
+| Variant | ICU | Binary | Download | For |
+|---|---|---|---|---|
+| `node-v22.23.4-wii-ppc32-jit-r6` | no | 76 MB | 25 MB | Wii |
+| `node-v22.23.4-wii-ppc32-jit-r6-icu` | full | 116 MB | 42 MB | Wii U |
+
+The ICU variant has not been tested on a Wii, which has only 74 MB of RAM.
+
+Changes since `jit-r5`:
+
+- **Fixes a rare crash in every program that uses WebAssembly, including `fetch`.**
+  A branch reaches 32 MB, and `jit-r5` did not build the long-distance jump table
+  for WebAssembly functions. When a module's code ended up in two regions further
+  apart than that, the process died with a segmentation fault. It depended on
+  where the kernel placed the memory: one crash was seen in regular testing.
+- Packages whose JavaScript glue assumes a little-endian host now work, for
+  example `sql.js`. See [WebAssembly](#webassembly) for how.
+- 64-bit `Atomics` and 64-bit WebAssembly atomics are atomic across threads. In
+  `jit-r5`, four threads updating one value a million times lost thousands of
+  updates.
+- The ICU variant adds `Intl`, `String.prototype.normalize`, Unicode property
+  escapes, and `TextDecoder` with `fatal: true` or legacy encodings.
 
 It runs with **V8 JIT enabled**, including the Sparkplug baseline tier, and
 with the fast API call fix from `jit-r3`.
@@ -31,9 +40,10 @@ and V8 removed its PPC 32-bit code paths in 2024. This build restores those
 code paths and substitutes the missing instructions in the code generator,
 rather than working around the symptoms in JavaScript.
 
-The binary SHA-256 is recorded in `SHA256SUMS.node-v22.23.4-wii-ppc32-jit-r5`.
+The binary SHA-256 is recorded in `SHA256SUMS.node-v22.23.4-wii-ppc32-jit-r6`
+and `SHA256SUMS.node-v22.23.4-wii-ppc32-jit-r6-icu`.
 The complete source change against the 22.23.4 tarball is
-`patches/node-v22.23.4-wii-ppc32-jit-r5.patch`; the numbered patches describe
+`patches/node-v22.23.4-wii-ppc32-jit-r6.patch`; the numbered patches describe
 the individual changes.
 
 This repository distributes a tested binary and the patches used to produce it.
@@ -48,16 +58,45 @@ verify each chunk separately:
 ```sh
 git clone --depth 1 --filter=blob:none --no-checkout --branch chunks https://github.com/tanpang-dev/node-wii-ppc32.git node22-chunks
 cd node22-chunks
-git show HEAD:install-jit-from-chunks-r5.sh > install-jit-from-chunks-r5.sh
-chmod 755 install-jit-from-chunks-r5.sh
-./install-jit-from-chunks-r5.sh /root/node22-jit-r5
+git show HEAD:install-jit-from-chunks-r6.sh > install-jit-from-chunks-r6.sh
+chmod 755 install-jit-from-chunks-r6.sh
+./install-jit-from-chunks-r6.sh /root/node22-jit-r6
 ```
+
+For the ICU variant, run
+`./install-jit-from-chunks-r6.sh --icu /root/node22-jit-r6` instead.
 
 The installer retries each missing chunk, verifies every chunk, verifies the
 combined gzip file and the final executable, then runs a self-test. It does not
 replace the system Node.js installation.
 
 ## Verification
+
+`jit-r6` was validated on the same two consoles as `jit-r5`: the variant without
+ICU on both, the ICU variant on the Wii U only. "Same results" means the same as
+Node.js on an Apple silicon Mac.
+
+- 64-bit atomics with four threads, in `Atomics` and in WebAssembly, checking for
+  lost updates and torn reads: one million iterations on the Wii U and 20,000 on
+  the Wii, no errors
+- WebAssembly code spread over regions 40 MB apart by a test library, which
+  crashes `jit-r5` every time
+- Every typed array method and every `Atomics` operation on WebAssembly memory,
+  same results
+- 13 npm packages that use WebAssembly, on the Wii U. 12 give the same results
+  with the ICU variant: `sql.js`, `anki-apkg-export`, `brotli-wasm`, `hash-wasm`,
+  `quickjs-emscripten`, `web-tree-sitter`, `opusscript`, `tiktoken`, `resvg`,
+  `yoga-wasm-web`, `sqlite-wasm` and `cjs-module-lexer`. Without ICU,
+  `brotli-wasm`, `tiktoken` and `resvg` fail. `es-module-lexer` 3 fails on both
+- On the Wii: `sql.js`, `hash-wasm`, and `fetch` to a local server
+- The `jit-r5` instruction, `Math.sqrt`, unaligned float and `crypto` checks, on
+  both variants
+- ICU variant: `npm install` of a real package; date, number, collation,
+  normalization and Shift_JIS checks, same results
+
+Startup is about 3% slower than before the typed array change (652 against
+641 ms on the Wii U). `sql.js` inserting and querying 3,000 rows takes about 7
+seconds on the Wii U and 17 to 22 seconds on the Wii.
 
 `jit-r5` was validated on Wii Linux (PowerPC 750CL, 729 MHz, 74 MB RAM) and on
 Wii U Linux (Espresso, 2 GB RAM). "Same results" below means the same as Node.js
@@ -215,6 +254,7 @@ succeeds without `--no-turbo-fast-api-calls`.
 | `0005-build-cross-and-openssl-ppc.patch` | Cross-build configuration, and the missing OpenSSL `linux-ppc` branch. Without it, the arch selection falls back to `linux-x86_64` and bakes `-DL_ENDIAN` into a big-endian target. |
 | `0008-node-skip-wasm-flags-ppc32.patch` | Skips the WebAssembly feature flags Node passes to V8 at startup since 22.12. WebAssembly is disabled on PPC32, and V8 rejects the unknown flags with `bad option`. |
 | `0009-enable-webassembly-ppc32.patch` | Enables WebAssembly, replacing `0008`: PPC32 jump tables, TurboFan in place of Liftoff, and little-endian 64-bit atomics. Also fixes 8/16-bit atomics, `extsw`, float to unsigned conversion, unaligned floats, `isel` and `sqrt` of very small numbers. |
+| `0010-icu-atomic64-wasm-fixes-ppc32.patch` | Builds far jump tables for WebAssembly functions, makes 64-bit atomics atomic across threads, treats typed arrays on WebAssembly memory as little-endian, and makes `configure.py` pick big-endian ICU data when cross-compiling for PPC32. |
 
 The numbered patches `0001`-`0007` were written against 22.11.0 and apply to
 22.23.4 unchanged.
@@ -226,21 +266,38 @@ Liftoff, is not ported: its PPC implementation assumes an i64 fits in one
 register. Every function is compiled by TurboFan instead, so large modules take
 longer to start.
 
+WebAssembly memory is little-endian, but typed arrays such as `Int32Array` use
+the CPU's byte order, which is big-endian here. Much JavaScript glue, including
+Emscripten's, ignores this. Since `jit-r6`, 16-bit and wider typed arrays created
+on such a buffer read and write little-endian, and `Atomics` accepts them. This
+takes effect when a program first touches the `WebAssembly` global, and at
+startup in worker threads. Arrays on ordinary buffers keep the CPU's byte order,
+with one exception: a `Uint32Array` on a buffer that starts with the WebAssembly
+magic number is also little-endian, because Emscripten checks the magic number
+that way. Set `NODE_WASM_NATIVE_ENDIAN_VIEWS=1` to turn all of this
+off, for example for code that already swaps bytes itself.
+
 Known limits:
 
-- **Some packages do not work because their JavaScript glue assumes a
-  little-endian host.** WebAssembly memory is little-endian, but typed arrays
-  such as `Int32Array` use the CPU's byte order, which is big-endian here.
-  `sql.js` fails for this reason. Its WebAssembly code itself is fine: it gives
-  correct results once the glue is corrected.
-- **This build has no ICU**, so `new TextDecoder(..., { fatal: true })` throws.
-  `brotli-wasm` fails on that.
+- These little-endian arrays are `Proxy` objects. Element access is slower,
+  about 5 microseconds for a read and a write on the Wii U. `ArrayBuffer.isView`
+  returns `false` for them and `structuredClone` rejects them.
+- In programs that use WebAssembly, and in worker threads, `Atomics` calls on
+  ordinary arrays take about 0.1 microseconds longer on the Wii U.
+- A `Uint16Array` created with an explicit byte offset keeps the CPU's byte order,
+  because `cjs-module-lexer` and `es-module-lexer` 1 swap bytes themselves.
+- Code in a separate `vm` context, such as Jest tests, does not get the change.
 - **SIMD is not supported.** The CPU has no suitable instructions.
-- **64-bit atomics are not atomic across threads**, in `Atomics` and in
-  WebAssembly. The CPU has no 64-bit atomic instruction.
+  `es-module-lexer` 3 needs SIMD. Version 1 works.
+- 64-bit atomics use one lock for the whole process, because the CPU has no
+  64-bit atomic instruction. They are not atomic between processes, and a
+  non-atomic write to the same address can be lost.
 - WebAssembly breakpoints in the debugger do not work. They need Liftoff.
 
 ## Previous Builds
+
+`node-v22.23.4-wii-ppc32-jit-r5` is the same Node.js version, without ICU and
+without the `jit-r6` changes. It can crash when WebAssembly is used. Its installer is `install-jit-from-chunks-r5.sh`.
 
 `node-v22.23.4-wii-ppc32-jit-r4` is the same Node.js version without
 WebAssembly. Its installer is `install-jit-from-chunks-r4.sh`.
